@@ -255,10 +255,25 @@ $(getent ahostsv6 "$name" 2>/dev/null | awk '{print $1}' | sed 's/%.*//')"
     [ -n "$WANT" ] || remote_die "cannot resolve the latest home snapshot"
   fi
 
-  BASE_STAGING="$STAGING"
   MARK="$STAGING/.dr-restore-complete"
+  # Record which staging dir currently matches the wanted snapshot. A refresh
+  # restores into "$STAGING.<snap>" and must NOT mark the base dir as current
+  # (doing that made a later resume reuse a stale base tree).
+  ACTIVE="$STAGING.current"
   REFRESH=false
-  if [ -f "$MARK" ]; then
+  ACTIVE_DIR=""
+  if [ -f "$ACTIVE" ]; then
+    ACTIVE_DIR="$(tr -d '\r\n' < "$ACTIVE")"
+    if [ -n "$ACTIVE_DIR" ] && [ -f "$ACTIVE_DIR/.dr-restore-complete" ] \
+       && [ "$(tr -d '\r\n' < "$ACTIVE_DIR/.dr-restore-complete")" = "$WANT" ] \
+       && [ "$FRESH" != "true" ]; then
+      STAGING="$ACTIVE_DIR"
+      MARK="$STAGING/.dr-restore-complete"
+    else
+      ACTIVE_DIR=""
+    fi
+  fi
+  if [ -z "$ACTIVE_DIR" ] && [ -f "$MARK" ]; then
     OLD="$(tr -d '\r\n' < "$MARK")"
     if [ "$OLD" != "$WANT" ] || [ "$FRESH" = "true" ]; then
       printf '[remote] staging has snapshot %s but %s is wanted; refreshing\n' "$OLD" "$WANT"
@@ -279,12 +294,17 @@ $(getent ahostsv6 "$name" 2>/dev/null | awk '{print $1}' | sed 's/%.*//')"
     restic --no-lock restore "$WANT" --target "$STAGING" \
       --include /home/cda/servyy-container --include /home/cda/.ssh
     printf '%s\n' "$WANT" > "$MARK"
-    # Keep the base marker current too: a later resume without --fresh
-    # must recognise that the already-refreshed staging is up to date.
-    printf '%s\n' "$WANT" > "$BASE_STAGING/.dr-restore-complete"
   fi
-  BARE="$STAGING/home/cda/servyy-container/ci/data/git/repositories/cda/servyy-container.git"
-  [ -d "$BARE" ] || remote_die "restored bare repo not found"
+  printf '%s\n' "$STAGING" > "$ACTIVE"
+  # The bare repo moved from cda/ to lehel/ with the org move; resolve it by
+  # owner preference instead of hardcoding one, so a future move does not break
+  # DR with "restored bare repo not found".
+  BARE=""
+  for owner in lehel cda; do
+    candidate="$STAGING/home/cda/servyy-container/ci/data/git/repositories/$owner/servyy-container.git"
+    [ -d "$candidate" ] && { BARE="$candidate"; break; }
+  done
+  [ -n "$BARE" ] || remote_die "restored bare repo not found (no repositories/*/servyy-container.git under $STAGING)"
   printf 'snapshot: %s (staging %s)\n' "$WANT" "$STAGING"
 
   if [ "$REFRESH" = "true" ] && [ -d "$CHECKOUT" ]; then
@@ -375,6 +395,7 @@ $(getent ahostsv6 "$name" 2>/dev/null | awk '{print $1}' | sed 's/%.*//')"
   ANSIBLE_LIBRARY="$CHECKOUT/ansible/library" \
   ansible-playbook -i "$INVENTORY" dr/bootstrap.yml \
     -e "dr_staging=$STAGING" -e "dr_checkout=$CHECKOUT" -e "dr_branch=$BRANCH" \
+    -e "dr_bare=$BARE" \
     -e "dr_snapshot=$SNAPSHOT" -e "dr_rehearsal_container=$IS_CONTAINER"
 
   cd "$CHECKOUT/ansible"
